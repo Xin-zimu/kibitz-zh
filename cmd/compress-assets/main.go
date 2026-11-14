@@ -6,6 +6,7 @@ package main
 
 import (
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +15,28 @@ import (
 
 	"github.com/andybalholm/brotli"
 )
+
+// wasmPartCount is how many independently-compressed chunks the browser core is
+// split into. The client fetches them in parallel: on a lossy long-haul link a
+// single TCP stream is limited by its congestion window (measured ~17 KB/s from
+// China to the relay), while six parallel streams sustained ~82 KB/s — a 4.7x
+// throughput gain that turns a three-minute first load into roughly half a
+// minute. Six matches the per-origin HTTP/1.1 connection limit, so a seventh
+// part would only queue behind the others.
+const wasmPartCount = 6
+
+// wasmPartManifest is what the client reads before fetching the parts. Sizes are
+// the DECOMPRESSED byte counts, so the client can verify every part and the
+// reassembled core instead of trusting a truncated stream.
+type wasmPartManifest struct {
+	Total int        `json:"total"`
+	Parts []wasmPart `json:"parts"`
+}
+
+type wasmPart struct {
+	Name string `json:"name"`
+	Size int    `json:"size"`
+}
 
 // compressible extensions — text and wasm. Already-compressed assets (png, gz,
 // br) are skipped.
@@ -34,7 +57,10 @@ func main() {
 }
 
 func run(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	// 1) Precompress every regular compressible asset (the whole shell plus the
+	//    whole wasm core, which stays as the fallback for clients that cannot do
+	//    parallel range fetches).
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -60,6 +86,74 @@ func run(dir string) error {
 		fmt.Printf("  %-20s %8d  → br %8d  gz %8d\n", filepath.Base(p), len(data), fileSize(p+".br"), fileSize(p+".gz"))
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	// 2) Split the core into separately compressed parts + a manifest. Done after
+	//    the walk so the newly written parts and manifest are not themselves
+	//    swept up by the loop above.
+	return splitWasm(filepath.Join(dir, "kibitz.wasm"))
+}
+
+// splitWasm cuts the wasm core into wasmPartCount equally sized chunks, writes a
+// brotli and gzip sibling for each (the relay negotiates whichever the browser
+// accepts), and writes kibitz.wasm.parts.json describing them. A missing core is
+// not an error: `make wasm` always builds it first, and a stale tree without one
+// should still compress the shell.
+func splitWasm(wasmPath string) error {
+	data, err := os.ReadFile(wasmPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+
+	chunk := (len(data) + wasmPartCount - 1) / wasmPartCount
+	manifest := wasmPartManifest{Total: len(data), Parts: make([]wasmPart, 0, wasmPartCount)}
+	for i := 0; i < wasmPartCount; i++ {
+		lo := i * chunk
+		if lo >= len(data) {
+			break
+		}
+		hi := lo + chunk
+		if hi > len(data) {
+			hi = len(data)
+		}
+		seg := data[lo:hi]
+		name := fmt.Sprintf("%s.part%d", filepath.Base(wasmPath), i)
+		p := filepath.Join(filepath.Dir(wasmPath), name)
+		// Each part is ~1.9 MB, so use the same quality as the whole core.
+		if err := writeBrotli(p+".br", seg, 9); err != nil {
+			return err
+		}
+		if err := writeGzip(p+".gz", seg); err != nil {
+			return err
+		}
+		manifest.Parts = append(manifest.Parts, wasmPart{Name: name, Size: len(seg)})
+		fmt.Printf("  %-20s %8d  → br %8d  gz %8d\n", name, len(seg), fileSize(p+".br"), fileSize(p+".gz"))
+	}
+
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	mp := filepath.Join(filepath.Dir(wasmPath), "kibitz.wasm.parts.json")
+	if err := os.WriteFile(mp, body, 0o644); err != nil {
+		return err
+	}
+	if err := writeBrotli(mp+".br", body, brotli.BestCompression); err != nil {
+		return err
+	}
+	if err := writeGzip(mp+".gz", body); err != nil {
+		return err
+	}
+	fmt.Printf("  %-20s %8d parts  → br %8d  gz %8d\n", "wasm manifest", len(manifest.Parts), fileSize(mp+".br"), fileSize(mp+".gz"))
+	return nil
 }
 
 func writeBrotli(path string, data []byte, quality int) error {

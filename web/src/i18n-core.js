@@ -107,6 +107,9 @@ window.kibitzI18n.register("en", {
   "home.joiningPhrase": "joining {phrase}…",
   "home.wasmMissing": "wasm_exec.js missing — run `make wasm`",
   "home.coreLoadFailed": "couldn't load the core: {err}",
+  "home.coreLoading": "loading core…",
+  "home.coreProgress": "loading core… {mb} MB ({done}/{total})",
+  "home.coreRetryBtn": "Retry",
   "home.hostingAs": "You're hosting as {name}.",
 
   "outcome.abandoned": "Game abandoned",
@@ -229,6 +232,9 @@ window.kibitzI18n.register("zh", {
   "home.joiningPhrase": "正在加入 {phrase}…",
   "home.wasmMissing": "缺少 wasm_exec.js —— 请运行 `make wasm`",
   "home.coreLoadFailed": "无法加载核心：{err}",
+  "home.coreLoading": "正在加载游戏核心…",
+  "home.coreProgress": "正在加载游戏核心…已接收 {mb} MB（{done}/{total} 段）",
+  "home.coreRetryBtn": "重试",
   "home.hostingAs": "你正以 {name} 的身份开局。",
 
   "outcome.abandoned": "游戏已放弃",

@@ -865,19 +865,181 @@
 
   // ---- boot the core --------------------------------------------------------
 
-  (async () => {
+  // The core is ~11 MB raw (2.4 MB brotli). On a lossy long-haul link a single
+  // TCP stream is bound by its congestion window — measured ~17 KB/s from China
+  // to the relay, while six parallel streams sustained ~82 KB/s. So `make wasm`
+  // also emits six separately compressed parts plus a manifest, and we fetch
+  // them in parallel. Every part is length-checked against the manifest before
+  // it is accepted (a truncated body still arrives as a 200), retried on its
+  // own, and a relay that has no manifest at all falls back to the whole file.
+  const CORE = "kibitz.wasm";
+  const CORE_MANIFEST = "kibitz.wasm.parts.json";
+  const CORE_ATTEMPTS = 4;
+
+  const setStatus = (text) => {
+    const el = $("home-status");
+    if (el) el.textContent = text;
+  };
+  const tr = (key, fallback) => (window.T ? window.T(key, fallback) : fallback);
+
+  // readAll drains a response, reporting byte counts as they land so the status
+  // line visibly moves during a slow load instead of looking frozen.
+  async function readAll(res, onChunk) {
+    if (!res.body || typeof res.body.getReader !== "function") {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      onChunk(buf.length);
+      return buf;
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+      onChunk(value.length);
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.length;
+    }
+    return out;
+  }
+
+  // fetchPart retries transient failures. A 404/410 is permanent: it means this
+  // relay predates splitting, which is a signal to fall back, not to retry.
+  async function fetchPart(url, expected, onChunk) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= CORE_ATTEMPTS; attempt++) {
+      try {
+        const res = await fetch(url, { cache: "no-cache" });
+        if (!res.ok) {
+          const err = new Error("HTTP " + res.status);
+          err.permanent = res.status === 404 || res.status === 410;
+          throw err;
+        }
+        const bytes = await readAll(res, onChunk);
+        if (expected && bytes.length !== expected) {
+          // Give the progress counter its bytes back before retrying.
+          onChunk(-bytes.length);
+          throw new Error("short read " + bytes.length + "/" + expected);
+        }
+        return bytes;
+      } catch (err) {
+        lastErr = err;
+        if (err && err.permanent) throw err;
+        if (attempt < CORE_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  async function loadParts() {
+    const res = await fetch(CORE_MANIFEST, { cache: "no-cache" });
+    if (!res.ok) {
+      const err = new Error("HTTP " + res.status);
+      err.permanent = true;
+      throw err;
+    }
+    const manifest = await res.json();
+    if (!manifest || !Array.isArray(manifest.parts) || manifest.parts.length === 0) {
+      const err = new Error("bad manifest");
+      err.permanent = true;
+      throw err;
+    }
+
+    const total = manifest.parts.length;
+    let received = 0;
+    let doneParts = 0;
+    const render = () =>
+      setStatus(
+        tr("home.coreProgress", "loading core… {mb} MB ({done}/{total})")
+          .replace("{mb}", (received / 1048576).toFixed(1))
+          .replace("{done}", String(doneParts))
+          .replace("{total}", String(total))
+      );
+    render();
+
+    const buffers = new Array(total);
+    await Promise.all(
+      manifest.parts.map((part, i) =>
+        fetchPart(part.name, part.size, (n) => {
+          received += n;
+          render();
+        }).then((bytes) => {
+          buffers[i] = bytes;
+          doneParts += 1;
+          render();
+        })
+      )
+    );
+
+    const size = buffers.reduce((a, b) => a + b.length, 0);
+    if (manifest.total && size !== manifest.total) {
+      throw new Error("core size " + size + "/" + manifest.total);
+    }
+    const out = new Uint8Array(size);
+    let off = 0;
+    for (const b of buffers) {
+      out.set(b, off);
+      off += b.length;
+    }
+    return out;
+  }
+
+  async function loadWhole() {
+    setStatus(tr("home.coreLoading", "loading core…"));
+    const res = await fetch(CORE, { cache: "no-cache" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return readAll(res, () => {});
+  }
+
+  function showRetry(err) {
+    const el = $("home-status");
+    if (!el) return;
+    const msg = err && err.message ? err.message : String(err);
+    el.textContent = tr("home.coreLoadFailed", "couldn't load the core: {err}").replace("{err}", msg);
+    if ($("btn-core-retry")) return;
+    const btn = document.createElement("button");
+    btn.id = "btn-core-retry";
+    btn.type = "button";
+    btn.className = "ghost";
+    btn.style.marginTop = "0.6rem";
+    btn.textContent = tr("home.coreRetryBtn", "Retry");
+    btn.addEventListener("click", () => {
+      btn.remove();
+      void boot();
+    });
+    el.after(btn);
+  }
+
+  async function boot() {
     if (typeof Go === "undefined") {
-      $("home-status").textContent = window.T("home.wasmMissing","wasm_exec.js missing — run `make wasm`");
+      setStatus(window.T("home.wasmMissing", "wasm_exec.js missing — run `make wasm`"));
       return;
     }
     try {
+      let bytes;
+      try {
+        bytes = await loadParts();
+      } catch (err) {
+        if (!(err && err.permanent)) throw err;
+        bytes = await loadWhole(); // relay without split parts
+      }
       const go = new Go();
-      const result = await WebAssembly.instantiateStreaming(fetch("kibitz.wasm"), go.importObject);
-      go.run(result.instance);
+      const instance = await WebAssembly.instantiate(bytes, go.importObject);
+      go.run(instance);
     } catch (err) {
-      $("home-status").textContent = window.T("home.coreLoadFailed","couldn't load the core: {err}").replace("{err}", err);
+      showRetry(err);
     }
-  })();
+  }
+
+  void boot();
 
   // Register the service worker so the app is installable and its shell loads
   // offline. Fire-and-forget after load so it never competes with the WASM

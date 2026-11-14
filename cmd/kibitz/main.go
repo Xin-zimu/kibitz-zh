@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,7 +67,9 @@ func dashboardConfigFromEnv() (dashboard.Config, bool) {
 func precompressed(dist fs.FS, raw http.Handler) http.HandlerFunc {
 	encs := []struct{ token, ext string }{{"br", ".br"}, {"gzip", ".gz"}}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
+		// HEAD is served from the compressed representation too, so a client can
+		// learn the wire size it is about to download without transferring it.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			raw.ServeHTTP(w, r)
 			return
 		}
@@ -98,11 +101,82 @@ func precompressed(dist fs.FS, raw http.Handler) http.HandlerFunc {
 			}
 			h.Set("Content-Encoding", e.token)
 			h.Set("Content-Type", contentType(p))
-			_, _ = w.Write(b)
+			h.Set("Accept-Ranges", "bytes")
+			// Set the length of the ENCODED body explicitly. net/http omits
+			// Content-Length whenever Content-Encoding is set (it cannot know the
+			// wire size), which left every asset chunked — so a transfer that died
+			// halfway still arrived as a plain 200 with no way to tell it was
+			// short. The client now compares against this number and retries.
+			h.Set("Content-Length", strconv.Itoa(len(b)))
+			if start, end, ok := rangeFor(r, int64(len(b)), etag); ok {
+				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(b)))
+				h.Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(b[start : end+1])
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(b)
+			}
 			return
 		}
 		raw.ServeHTTP(w, r)
 	}
+}
+
+// rangeFor parses a single byte range over the ENCODED body (the bytes actually
+// on the wire, which is what Content-Range and Content-Length describe). It
+// deliberately ignores anything it does not fully understand — multi-range,
+// malformed, or a suffix larger than the body — because the caller then serves
+// the whole representation, which HTTP permits and which is always safe.
+// If-Range is honoured so a stale validator can never splice two deploys.
+func rangeFor(r *http.Request, size int64, etag string) (int64, int64, bool) {
+	spec := r.Header.Get("Range")
+	if spec == "" || size <= 0 || !strings.HasPrefix(spec, "bytes=") {
+		return 0, 0, false
+	}
+	if ir := r.Header.Get("If-Range"); ir != "" && ir != etag {
+		return 0, 0, false
+	}
+	spec = strings.TrimPrefix(spec, "bytes=")
+	if strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, false
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+	if startStr == "" {
+		// suffix form: bytes=-N means the last N bytes.
+		n, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, 0, false
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true
+	}
+	start, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || start < 0 || start >= size {
+		return 0, 0, false
+	}
+	end := size - 1
+	if endStr != "" {
+		end, err = strconv.ParseInt(endStr, 10, 64)
+		if err != nil || end < start {
+			return 0, 0, false
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	return start, end, true
 }
 
 // contentType maps a served path to its media type (the precompressed sibling
