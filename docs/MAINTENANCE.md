@@ -134,6 +134,8 @@ systemctl status kibitz.service | grep -i memory   # 单进程内存峰值
 | 悔棋仅一手、仅真人联机 | 对电脑/同屏不提供 | 无 | 设计选择 |
 | 观战者不能开局 | 服务端规则 | 无 | 不放宽 |
 | 上游 release/pages 工作流 | 已加 `if: github.repository == 'richardwooding/kibitz'`，Fork 上自动跳过 | 无 | 无需处理；发版用 `gh release create` 手动建 |
+| **首屏 WASM 下载中断** | v0.1.2 起改为 6 片并发下载、单片校验重试、整体长度校验 | 慢网下首屏仍需 60–90s；中断只影响单片，不再整包重来 | 根治需 CDN 或境内节点，目前无备案域名，暂不做 |
+| 静态响应曾为 chunked | 压缩响应缺 Content-Length，断流仍报 200 | 浏览器无法判断是否下完 | v0.1.2 已补（含 HEAD、单 Range） |
 
 新增问题按同一格式追加一行，修复后保留记录并标注版本号。
 
@@ -163,7 +165,23 @@ systemctl status kibitz.service | grep -i memory   # 单进程内存峰值
 |---|---|
 | 页面打不开 / 502 | `systemctl is-active kibitz`；反向代理 upstream 端口是否与 `--listen` 一致 |
 | 页面能开但进不了房间 | `/ws` 的 `Upgrade`/`Connection` 头；`proxy_read_timeout` 是否过小 |
+| 页面卡在"正在加载游戏核心" | 跨境链路吞吐（见下）；`kibitz.access.log` 里 `kibitz.wasm.part*` 是否为 200 且字节数完整；缺 manifest 会回退整体下载 |
 | 第 6 个人打开就 429 | 限流桶是否退化成全站共用：`X-Forwarded-For` 是否覆盖式、`--trusted-proxies` 是否只含本机代理 |
 | 改前端不生效 | 是否忘了 `make wasm`（`.br/.gz` 与二进制内嵌资源都会是旧的） |
 | 局面两端不一致 | 收集两端浏览器 Console 与操作时序；这类问题属协议层，先回滚再排查 |
 | 重启后所有人掉线 | 预期行为：无持久化 |
+
+### 跨境链路吞吐自检
+
+```sh
+# 单流 vs 6 流并发：并发若显著更快，说明瓶颈是单流拥塞窗口而非总带宽
+curl -s --noproxy '*' -o /dev/null -w 'single %{size_download}B %{time_total}s\n' \
+  --max-time 20 http://<host>/kibitz.wasm.part0
+for i in 0 1 2 3 4 5; do
+  curl -s --noproxy '*' -o /dev/null -w "p$i %{size_download}B %{time_total}s\n" \
+    http://<host>/kibitz.wasm.part$i &
+done; wait
+```
+
+服务器自身出方向带宽可用 `curl -X POST --data-binary @<10MB文件> https://speed.cloudflare.com/__up`
+核对；若服务器出带宽正常而客户端仍慢，问题在跨境链路，改配置无效。
