@@ -109,6 +109,7 @@ window.kibitzI18n.register("en", {
   "home.coreLoadFailed": "couldn't load the core: {err}",
   "home.coreLoading": "loading core…",
   "home.coreProgress": "loading core… {mb} MB ({done}/{total})",
+  "home.coreStarting": "starting…",
   "home.coreRetryBtn": "Retry",
   "home.hostingAs": "You're hosting as {name}.",
 
@@ -234,6 +235,7 @@ window.kibitzI18n.register("zh", {
   "home.coreLoadFailed": "无法加载核心：{err}",
   "home.coreLoading": "正在加载游戏核心…",
   "home.coreProgress": "正在加载游戏核心…已接收 {mb} MB（{done}/{total} 段）",
+  "home.coreStarting": "正在启动…",
   "home.coreRetryBtn": "重试",
   "home.hostingAs": "你正以 {name} 的身份开局。",
 

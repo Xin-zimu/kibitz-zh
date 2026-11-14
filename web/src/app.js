@@ -1032,8 +1032,16 @@
         bytes = await loadWhole(); // relay without split parts
       }
       const go = new Go();
-      const instance = await WebAssembly.instantiate(bytes, go.importObject);
-      go.run(instance);
+      // WebAssembly.instantiate with a buffer resolves to {module, instance},
+      // NOT a bare Instance. Passing the wrapper to go.run() trips its
+      // `instance instanceof WebAssembly.Instance` guard, and because run() is
+      // async the rejection never reached this try/catch — the page sat on the
+      // last progress line with no error. Unwrap explicitly, and attach the
+      // rejection handler so a core that fails to boot is reported, not silent.
+      const res = await WebAssembly.instantiate(bytes, go.importObject);
+      const instance = res instanceof WebAssembly.Instance ? res : res.instance;
+      setStatus(tr("home.coreStarting", "starting…"));
+      go.run(instance).catch((err) => showRetry(err));
     } catch (err) {
       showRetry(err);
     }
