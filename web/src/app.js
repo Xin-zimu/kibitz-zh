@@ -18,6 +18,7 @@
     activeGame: null, // module id when a pane is open; null = picker
     solo: false, // local session (no relay): pass-and-play or vs the computer
     vsBot: false, // solo vs the computer (user is player 1; a bot drives player 2)
+    services: null, // IDs registered in the current solo mux
     inSession: false, // pushed a history entry for the session (lobby/table)
     endpoints: {}, // id -> Web Push endpoint (from the ctl roster)
   };
@@ -204,7 +205,11 @@
       el.appendChild(hint);
     }
     for (const [id, mod] of Object.entries(games)) {
-      el.appendChild(buildGameCard(id, mod, canStart));
+      const serviceID = id === "bg" ? "backgammon" : id;
+      const registered = !state.solo || !state.services || state.services.has(serviceID);
+      // The regular solo session offers a separate Party session even though
+      // it doesn't itself register Party. Once in Party, only its own cards work.
+      if (registered || id === "gomokup") el.appendChild(buildGameCard(id, mod, canStart));
     }
   }
 
@@ -440,6 +445,7 @@
     roster(e) {
       announceHostChange(e);
       state.members = e.members;
+      state.services = Array.isArray(e.services) ? new Set(e.services) : null;
       state.names = {};
       for (const [id, n] of Object.entries(e.names || {})) state.names[Number(id)] = n;
       state.endpoints = {};
@@ -874,6 +880,8 @@
   // own, and a relay that has no manifest at all falls back to the whole file.
   const CORE = "kibitz.wasm";
   const CORE_MANIFEST = "kibitz.wasm.parts.json";
+  const CORE_INTEGRITY = document.currentScript.dataset.coreIntegrity;
+  const SW_RELEASE = document.currentScript.dataset.swRelease;
   const CORE_ATTEMPTS = 4;
 
   const setStatus = (text) => {
@@ -943,7 +951,7 @@
     const res = await fetch(CORE_MANIFEST, { cache: "no-cache" });
     if (!res.ok) {
       const err = new Error("HTTP " + res.status);
-      err.permanent = true;
+      err.permanent = res.status === 404 || res.status === 410;
       throw err;
     }
     const manifest = await res.json();
@@ -989,12 +997,17 @@
       out.set(b, off);
       off += b.length;
     }
+    if (CORE_INTEGRITY) {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", out));
+      const receivedIntegrity = "sha256-" + btoa(String.fromCharCode(...digest));
+      if (receivedIntegrity !== CORE_INTEGRITY) throw new Error("core SHA-256 mismatch; reload to update");
+    }
     return out;
   }
 
   async function loadWhole() {
     setStatus(tr("home.coreLoading", "loading core…"));
-    const res = await fetch(CORE, { cache: "no-cache" });
+    const res = await fetch(CORE, { cache: "no-cache", integrity: CORE_INTEGRITY });
     if (!res.ok) throw new Error("HTTP " + res.status);
     return readAll(res, () => {});
   }
@@ -1026,7 +1039,7 @@
     try {
       let bytes;
       try {
-        bytes = await loadParts();
+        bytes = CORE_INTEGRITY && !crypto.subtle ? await loadWhole() : await loadParts();
       } catch (err) {
         if (!(err && err.permanent)) throw err;
         bytes = await loadWhole(); // relay without split parts
@@ -1054,7 +1067,8 @@
   // fetch; failure (unsupported, insecure context) is non-fatal.
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("service-worker.js").catch(() => {});
+      const worker = SW_RELEASE ? "service-worker.js?release=" + encodeURIComponent(SW_RELEASE) : "service-worker.js";
+      navigator.serviceWorker.register(worker, { updateViaCache: "none" }).catch(() => {});
     });
   }
 })();

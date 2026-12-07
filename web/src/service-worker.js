@@ -3,13 +3,14 @@
 //   • the whole app shell (navigations, the WASM core, JS/CSS/icons) is served
 //     NETWORK-FIRST: fresh when online, so a deploy is never served stale and a
 //     user can't run a fresh index.html against an old cached app.js. The cache
-//     is only an offline fallback.
+//     is only an offline fallback. Responses marked private or no-store
+//     (for example, behind Basic Auth) are never written to Cache Storage.
 //   • /ws (the relay WebSocket) is never touched — it isn't a fetch anyway.
 // The relay stays a blind static server; this file adds no network behaviour of
 // its own, only caching of what the page already requests.
 //
-// Bump CACHE when the shell asset set changes to evict old caches on activate.
-const CACHE = "kibitz-shell-v12";
+// The asset compressor replaces this with the build's shell fingerprint.
+const CACHE = "kibitz-shell-build";
 
 // The small shell precached on install so an installed app opens offline. The
 // ~9MB WASM core is intentionally NOT precached — it caches on first fetch.
@@ -17,6 +18,8 @@ const SHELL = [
   "/",
   "style.css",
   "app.js",
+  "i18n.js",
+  "i18n-core.js",
   "board.js",
   "bgboard.js",
   "c4board.js",
@@ -42,18 +45,28 @@ const SHELL = [
 
 self.addEventListener("install", (e) => {
   self.skipWaiting();
-  e.waitUntil(
-    caches.open(CACHE).then((c) =>
-      // Best-effort: one missing asset must not fail the whole install.
-      Promise.allSettled(SHELL.map((u) => c.add(u)))
-    )
-  );
+  e.waitUntil(primeShell().catch(() => {}));
 });
+
+async function primeShell() {
+  // The worker URL is public even on the Basic Auth deployment. Its response
+  // policy tells us whether precaching is permitted without probing private URLs.
+  const policy = await fetch(self.location.href, { cache: "no-store", credentials: "omit" });
+  await policy.body?.cancel();
+  if (!policy.ok || excludesCaching(policy)) return;
+  const cache = await caches.open(CACHE);
+  // One missing asset must not fail the whole install.
+  await Promise.allSettled(SHELL.map(async (url) => {
+    const response = await fetch(url, { cache: "reload" });
+    const write = store(cache, url, response);
+    await Promise.all([write, response.body?.cancel()]);
+  }));
+}
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith("kibitz-shell-") && k !== CACHE).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -63,23 +76,43 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // let cross-origin pass through
-  if (url.pathname === "/ws") return; // never intercept the relay socket
-  e.respondWith(networkFirst(req)); // whole shell is network-first
+  const asset = url.pathname.slice(1);
+  if (req.mode !== "navigate" && !SHELL.includes(asset) && !/^kibitz\.wasm(?:\.parts\.json|\.part[0-5])?$/.test(asset)) return;
+  e.respondWith(networkFirst(e)); // whole shell is network-first
 });
 
 // networkFirst: fresh when online (a deploy is picked up immediately), cache as
 // the offline fallback — for navigations, fall back to the cached shell root.
-async function networkFirst(req) {
+async function networkFirst(event) {
+  const req = event.request;
   const cache = await caches.open(CACHE);
+  let res;
   try {
-    const res = await fetch(req);
-    if (res && res.ok) cache.put(req, res.clone());
-    return res;
+    res = await fetch(req);
   } catch (err) {
     const hit = (await cache.match(req)) || (req.mode === "navigate" && (await cache.match("/")));
     if (hit) return hit;
     throw err;
   }
+  event.waitUntil(store(cache, req, res));
+  return res;
+}
+
+async function store(cache, req, res) {
+  try {
+    if (excludesCaching(res)) {
+      await cache.delete(req);
+    } else if (res.ok && res.status !== 206) {
+      await cache.put(req, res.clone());
+    }
+  } catch {
+    // Cache quota and storage errors can't break network delivery.
+  }
+}
+
+function excludesCaching(res) {
+  const directives = (res.headers.get("Cache-Control") || "").split(",").map((part) => part.trim().toLowerCase());
+  return res.status === 401 || res.status === 403 || directives.includes("no-store") || directives.includes("private");
 }
 
 // ---- turn notifications ----------------------------------------------------

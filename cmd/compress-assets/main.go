@@ -6,11 +6,14 @@ package main
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/andybalholm/brotli"
@@ -57,6 +60,9 @@ func main() {
 }
 
 func run(dir string) error {
+	if err := pinShellAssets(dir); err != nil {
+		return err
+	}
 	// 1) Precompress every regular compressible asset (the whole shell plus the
 	//    whole wasm core, which stays as the fallback for clients that cannot do
 	//    parallel range fetches).
@@ -94,6 +100,72 @@ func run(dir string) error {
 	//    the walk so the newly written parts and manifest are not themselves
 	//    swept up by the loop above.
 	return splitWasm(filepath.Join(dir, "kibitz.wasm"))
+}
+
+// pinShellAssets binds the built HTML to the exact JS, CSS and WASM it was
+// built with. A deployment or offline fallback can otherwise mix releases
+// between requests even when all responses have the expected length.
+func pinShellAssets(dir string) error {
+	core, err := os.ReadFile(filepath.Join(dir, "kibitz.wasm"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	index := filepath.Join(dir, "index.html")
+	html, err := os.ReadFile(index)
+	if err != nil {
+		return err
+	}
+	asset := regexp.MustCompile(`(?:src|href)="([\w.-]+\.(?:js|css))"(?: integrity="[^"]*")?`)
+	var assetErr error
+	html = asset.ReplaceAllFunc(html, func(match []byte) []byte {
+		parts := asset.FindSubmatch(match)
+		if assetErr != nil {
+			return match
+		}
+		data, err := os.ReadFile(filepath.Join(dir, string(parts[1])))
+		if err != nil {
+			assetErr = err
+			return match
+		}
+		attribute, _, _ := strings.Cut(string(match), " ")
+		return []byte(attribute + ` integrity="` + integrity(data) + `"`)
+	})
+	if assetErr != nil {
+		return assetErr
+	}
+	coreAttr := regexp.MustCompile(`data-core-integrity="[^"]*"`)
+	if !coreAttr.Match(html) {
+		return fmt.Errorf("missing data-core-integrity in %s", index)
+	}
+	html = coreAttr.ReplaceAll(html, []byte(`data-core-integrity="`+integrity(core)+`"`))
+	workerPath := filepath.Join(dir, "service-worker.js")
+	worker, err := os.ReadFile(workerPath)
+	if err != nil {
+		return err
+	}
+	cache := regexp.MustCompile(`"kibitz-shell-[^"]+"`)
+	// Include worker policy and the entry document in the cache generation.
+	worker = cache.ReplaceAll(worker, []byte(`"kibitz-shell-build"`))
+	release := regexp.MustCompile(`data-sw-release="[^"]*"`)
+	if !release.Match(html) {
+		return fmt.Errorf("missing data-sw-release in %s", index)
+	}
+	html = release.ReplaceAll(html, []byte(`data-sw-release=""`))
+	key := sha256.Sum256(append(append([]byte{}, worker...), html...))
+	worker = cache.ReplaceAll(worker, []byte(fmt.Sprintf(`"kibitz-shell-%x"`, key)))
+	html = release.ReplaceAll(html, []byte(fmt.Sprintf(`data-sw-release="%x"`, key)))
+	if err := os.WriteFile(workerPath, worker, 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(index, html, 0o644)
+}
+
+func integrity(data []byte) string {
+	hash := sha256.Sum256(data)
+	return "sha256-" + base64.StdEncoding.EncodeToString(hash[:])
 }
 
 // splitWasm cuts the wasm core into wasmPartCount equally sized chunks, writes a

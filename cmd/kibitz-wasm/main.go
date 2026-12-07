@@ -352,7 +352,7 @@ func newServices() (ch *chat.Service, cs *chess.Service, bg *backgammon.Service,
 func start(client *session.Client, name string) {
 	ch, cs, bg, c4, gm, ck, rv, bs := newServices()
 	hx, dt, wq, xq, gn := hex.New(), dots.New(), weiqi.New(), xiangqi.New(), gin.New()
-	gp := gomokup.New() // Gomoku Party — networked-only (>2 players)
+	gp := gomokup.New() // Networked Gomoku Party; bot-only Party uses its own loopback.
 	mux := service.NewMux(client, ch, cs, bg, c4, gm, hx, dt, wq, xq, gn, gp, ck, rv, bs)
 	mux.SetName(name)      // no-op for a blank name; peers then see "#id"
 	mux.SetReconnectable() // survive transient drops; see reconnectNet
@@ -698,6 +698,7 @@ func startGame(id string) {
 
 func pump(mux *service.Mux, gen int, isSolo, vsBot bool) {
 	joined := false
+	hotseat := isSolo && !vsBot
 	for ev := range mux.Events() {
 		switch e := ev.(type) {
 		case service.Roster:
@@ -717,6 +718,15 @@ func pump(mux *service.Mux, gen int, isSolo, vsBot bool) {
 		case chess.Desync:
 			emitError("game desynchronized: " + e.Reason)
 		case backgammon.State:
+			// The host drives both sides in hotseat, but services normally
+			// include legal actions only on the receiving player's own turn.
+			if hotseat && e.Phase == "moving" && len(e.Legal) == 0 {
+				color := backgammon.White
+				if e.TurnID == e.BlackID {
+					color = backgammon.Black
+				}
+				e.Legal = backgammon.LegalTurns(e.Board, color, e.Dice[0], e.Dice[1])
+			}
 			emitBGState(e)
 		case backgammon.Danced:
 			emit("bg.danced", map[string]any{"by": uint32(e.By)})
@@ -735,14 +745,35 @@ func pump(mux *service.Mux, gen int, isSolo, vsBot bool) {
 		case weiqi.State:
 			emitWeiqiState(e)
 		case xiangqi.State:
+			if hotseat && e.TurnID != 0 && len(e.Legal) == 0 {
+				side := int8(1)
+				if e.TurnID == e.P2ID {
+					side = -1
+				}
+				e.Legal = xiangqi.LegalMoves(e.Board, side)
+			}
 			emitXiangqiState(e)
 		case gin.State:
 			emitGinState(e)
 		case checkers.State:
+			if hotseat && e.TurnID != 0 && len(e.Legal) == 0 {
+				side := checkers.Black
+				if e.TurnID == e.P2ID {
+					side = checkers.White
+				}
+				e.Legal = checkers.LegalMoves(e.Board, side)
+			}
 			emitCKState(e)
 		case checkers.DrawOffered:
 			emit("checkers.drawOffered", map[string]any{"from": uint32(e.From)})
 		case reversi.State:
+			if hotseat && e.TurnID != 0 && len(e.Legal) == 0 {
+				side := int8(1)
+				if e.TurnID == e.P2ID {
+					side = -1
+				}
+				e.Legal = reversi.LegalSquares(e.Board, side)
+			}
 			emitRVState(e)
 		case battleship.State:
 			emitBSState(e)
@@ -846,9 +877,13 @@ func emitRoster(e service.Roster) {
 	for id, ep := range e.Endpoints {
 		endpoints[fmt.Sprint(uint32(id))] = ep
 	}
+	services := make([]string, 0, len(e.Services))
+	for _, info := range e.Services {
+		services = append(services, info.ID)
+	}
 	emit("roster", map[string]any{
 		"members": members, "names": names,
-		"endpoints": endpoints, "pushKey": e.PushKey,
+		"endpoints": endpoints, "pushKey": e.PushKey, "services": services,
 	})
 }
 
